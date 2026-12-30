@@ -1,0 +1,31 @@
+name: Ubuntu acceptance capability
+on:
+  push:
+    branches: [codex/zz-test-cutover-runner-20261230]
+permissions: {}
+jobs:
+  capability:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 8
+    steps:
+      - name: Check standard Ubuntu service and sandbox support
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          uname -srmo
+          nproc
+          df -B1 --output=target,avail "$RUNNER_TEMP"
+          docker version --format '{{.Server.Version}}'
+          if ! command -v bwrap >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install --no-install-recommends -y bubblewrap
+          fi
+          bwrap --version
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl start "user@$(id -u).service"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          systemctl --user show -p Version
+          systemd-run --user --wait --pipe --collect --property=NoNewPrivileges=yes             "$(command -v bwrap)" --ro-bind / / --dev /dev --unshare-user --unshare-pid             --unshare-net --unshare-ipc --unshare-uts --proc /proc -- /bin/true
+          printf '%s\n' 'User service can run the bwrap proc-mount probe.'
