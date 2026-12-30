@@ -29,3 +29,41 @@ jobs:
           systemctl --user show -p Version
           systemd-run --user --wait --pipe --collect --property=NoNewPrivileges=yes             "$(command -v bwrap)" --ro-bind / / --dev /dev --unshare-user --unshare-pid             --unshare-net --unshare-ipc --unshare-uts --proc /proc -- /bin/true
           printf '%s\n' 'User service can run the bwrap proc-mount probe.'
+      - name: Verify an OCI image keeps its ID on this runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTIONS" = true
+          docker info --format '{{json .DriverStatus}}'
+          if ! docker info --format '{{json .DriverStatus}}' | grep -Fq 'io.containerd.snapshotter.v1'; then
+            sudo python3 - <<'PY'
+          import json
+          from pathlib import Path
+          config = Path("/etc/docker/daemon.json")
+          options = json.loads(config.read_text()) if config.exists() else {}
+          options.setdefault("features", {})["containerd-snapshotter"] = True
+          config.write_text(json.dumps(options, indent=2) + "\n")
+          PY
+            sudo systemctl restart docker
+          fi
+          docker info --format '{{json .DriverStatus}}' | grep -F 'io.containerd.snapshotter.v1'
+          work=$(mktemp -d "$RUNNER_TEMP/hep-oci-probe.XXXXXXXX")
+          mkdir "$work/context" "$work/mount"
+          printf '%s\n' 'hosted runner capability probe' > "$work/context/proof"
+          printf 'FROM scratch\nCOPY proof /proof\n' > "$work/context/Dockerfile"
+          docker buildx build --quiet --network=none --provenance=false --sbom=false --load \
+            --tag "hep-oci-probe:$GITHUB_RUN_ID" "$work/context"
+          image=$(docker image inspect --format '{{.Id}}' "hep-oci-probe:$GITHUB_RUN_ID")
+          docker save --output "$work/probe.tar" "$image"
+          tar -xOf "$work/probe.tar" index.json | jq -e --arg id "$image" 'any(.manifests[]; .digest == $id)'
+          tar -xOf "$work/probe.tar" manifest.json | jq -e 'all(.[]; ((.RepoTags // []) | length) == 0)'
+          docker image rm "hep-oci-probe:$GITHUB_RUN_ID"
+          if docker image inspect "$image" >/dev/null 2>&1; then docker image rm "$image"; fi
+          ! docker image inspect "$image" >/dev/null 2>&1
+          docker load --input "$work/probe.tar"
+          test "$(docker image inspect --format '{{.Id}}' "$image")" = "$image"
+          printf 'OCI ID after an untagged round trip: %s\n' "$image"
+          unshare --user --map-root-user --mount --propagation private \
+            sh -eu -c 'mount -t tmpfs -o size=64k,mode=0700,nosuid,nodev tmpfs "$1"; test "$(stat -f -c %T "$1")" = tmpfs' \
+            hep-oci-probe "$work/mount"
+          printf '%s\n' 'Private 64 KiB tmpfs is available.'
